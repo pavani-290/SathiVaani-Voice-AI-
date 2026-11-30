@@ -75,6 +75,7 @@ export const BillsPage: React.FC = () => {
     speakText,
     speakLocalized,
     startListening,
+    stopListening,
     voiceState,
   } = useSathi();
 
@@ -200,15 +201,19 @@ export const BillsPage: React.FC = () => {
         <div className="flex flex-col sm:flex-row gap-2.5">
           <button
             type="button"
-            onClick={() =>
-              startListening((spoken) => {
-                void handleAskBillQuestion(spoken);
-              })
-            }
+            onClick={() => {
+              if (voiceState === 'listening') {
+                stopListening();
+              } else {
+                startListening((spoken) => {
+                  void handleAskBillQuestion(spoken);
+                });
+              }
+            }}
             className="min-h-[48px] px-5 py-3 rounded-xl bg-[var(--sv-peach-soft)] border border-[var(--sv-terracotta)]/30 text-[var(--sv-ink)] font-semibold text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
           >
             <Mic className="w-4 h-4 text-[var(--sv-terracotta)]" aria-hidden="true" />
-            <span>{voiceState === 'listening' ? 'Listening...' : 'Ask by Voice'}</span>
+            <span>{voiceState === 'listening' ? 'Tap to Finish' : 'Ask by Voice'}</span>
           </button>
 
           <form

@@ -4,7 +4,9 @@ import {
   Check,
   FileAudio,
   Globe,
+  History,
   Loader2,
+  Mic,
   PhoneCall,
   PhoneOff,
   Send,
@@ -18,6 +20,7 @@ import { VoiceVisualizer } from '../components/voice/VoiceVisualizer';
 import { SpeechControlsBar } from '../components/SpeechControlsBar';
 import { liveVoiceClient } from '../services/liveVoiceClient';
 import { speechService } from '../services/speechService';
+import { VoiceInputSource, VoiceInteractionEntry } from '../types/sathivaani';
 
 export const VoiceAssistantPage: React.FC = () => {
   const {
@@ -34,15 +37,25 @@ export const VoiceAssistantPage: React.FC = () => {
     setVoiceError,
     conversation,
     clearConversation,
+    voiceHistory,
+    recordVoiceInteraction,
+    clearVoiceHistory,
+    isSpeaking,
     startListening,
     stopListening,
     stopSpeech,
+    continuousVoice,
+    startVoiceConversation,
+    stopVoiceConversation,
     sendToAssistant,
     speakText,
+    speakLocalized,
   } = useSathi();
 
   const [manualInput, setManualInput] = useState('');
   const [confirmMode, setConfirmMode] = useState(false);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
+  const pendingSourceRef = useRef<VoiceInputSource>('text');
 
   // Real-time Live API (gemini-3.8-live) conversation state
   const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
@@ -52,6 +65,12 @@ export const VoiceAssistantPage: React.FC = () => {
   const liveUserBufferRef = useRef('');
   const liveAssistantBufferRef = useRef('');
 
+  useEffect(() => {
+    if (!isSpeaking) {
+      setReplayingId(null);
+    }
+  }, [isSpeaking]);
+
   // Explicit Gemini 3.5 Transcribe audio recording state
   const [transcribePhase, setTranscribePhase] = useState<'idle' | 'recording' | 'transcribing'>('idle');
   const [transcribeStream, setTranscribeStream] = useState<MediaStream | null>(null);
@@ -59,22 +78,46 @@ export const VoiceAssistantPage: React.FC = () => {
   useEffect(() => {
     return () => {
       liveVoiceClient.disconnect();
-      speechService.stopListening();
+      stopVoiceConversation();
     };
-  }, []);
+  }, [stopVoiceConversation]);
+
+  const handleStartVoiceConversation = () => {
+    if (liveStatus === 'connected' || liveStatus === 'connecting') {
+      endLiveConversation();
+    }
+    setManualInput('');
+    setConfirmMode(false);
+    startVoiceConversation();
+  };
+
+  const handleStopVoiceConversation = () => {
+    if (liveStatus === 'connected' || liveStatus === 'connecting') {
+      endLiveConversation();
+    }
+    if (transcribePhase === 'recording') {
+      speechService.stopAudioTranscription();
+    }
+    stopVoiceConversation();
+  };
 
   const handleMicPress = () => {
     if (liveStatus === 'connected' || liveStatus === 'connecting') {
       endLiveConversation();
       return;
     }
+    if (continuousVoice) {
+      if (voiceState === 'responding' || isSpeaking) {
+        startListening();
+      } else {
+        stopVoiceConversation();
+      }
+      return;
+    }
     if (voiceState === 'listening') {
-      stopListening();
+      stopVoiceConversation();
     } else {
-      startListening((finalText) => {
-        setManualInput(finalText);
-        setConfirmMode(true);
-      });
+      handleStartVoiceConversation();
     }
   };
 
@@ -150,6 +193,19 @@ export const VoiceAssistantPage: React.FC = () => {
         onModelSpeaking: (speaking) => {
           setLiveModelSpeaking(speaking);
         },
+        onTurnComplete: () => {
+          const uText = liveUserBufferRef.current.trim();
+          const aText = liveAssistantBufferRef.current.trim();
+          if (uText && aText) {
+            recordVoiceInteraction({
+              userTranscript: uText,
+              aiResponse: aText,
+              source: 'live',
+            });
+            liveUserBufferRef.current = '';
+            liveAssistantBufferRef.current = '';
+          }
+        },
         onError: (msg) => {
           setVoiceError(msg);
         },
@@ -158,6 +214,17 @@ export const VoiceAssistantPage: React.FC = () => {
   };
 
   const endLiveConversation = () => {
+    const uText = liveUserBufferRef.current.trim();
+    const aText = liveAssistantBufferRef.current.trim();
+    if (uText && aText) {
+      recordVoiceInteraction({
+        userTranscript: uText,
+        aiResponse: aText,
+        source: 'live',
+      });
+      liveUserBufferRef.current = '';
+      liveAssistantBufferRef.current = '';
+    }
     liveVoiceClient.disconnect();
     setLiveStatus('idle');
     setLiveStream(null);
@@ -190,6 +257,7 @@ export const VoiceAssistantPage: React.FC = () => {
       },
       onTranscribed: (transcript) => {
         setTranscribePhase('idle');
+        pendingSourceRef.current = 'transcribed';
         setManualInput(transcript);
         setLiveTranscript(transcript);
         setConfirmMode(true);
@@ -206,10 +274,33 @@ export const VoiceAssistantPage: React.FC = () => {
     e?.preventDefault();
     const toSend = manualInput.trim();
     if (!toSend) return;
+    const source = pendingSourceRef.current;
+    pendingSourceRef.current = 'text';
     setManualInput('');
     setLiveTranscript('');
     setConfirmMode(false);
-    void sendToAssistant(toSend);
+    void sendToAssistant(toSend, source);
+  };
+
+  const handleReplayHistory = (entry: VoiceInteractionEntry) => {
+    if (replayingId === entry.id && isSpeaking) {
+      stopSpeech();
+      setReplayingId(null);
+      return;
+    }
+    setReplayingId(entry.id);
+    if (entry.languageId === language.id) {
+      void speakText(entry.aiResponse, language);
+    } else {
+      void speakLocalized(entry.aiResponse, language);
+    }
+  };
+
+  const sourceLabel = (source: VoiceInputSource): string => {
+    if (source === 'live') return 'Live voice';
+    if (source === 'transcribed') return 'Audio transcript';
+    if (source === 'voice') return 'Voice transcript';
+    return 'Asked';
   };
 
   const handleActionNavigation = (actionType?: string, targetId?: string) => {
@@ -227,6 +318,16 @@ export const VoiceAssistantPage: React.FC = () => {
   };
 
   const isLiveActive = liveStatus === 'connected';
+  const isAnyVoiceActive =
+    continuousVoice ||
+    isLiveActive ||
+    liveStatus === 'connecting' ||
+    voiceState === 'listening' ||
+    voiceState === 'processing' ||
+    voiceState === 'responding' ||
+    isSpeaking ||
+    transcribePhase === 'recording';
+
   const effectiveMedallionState =
     liveStatus === 'connecting'
       ? 'processing'
@@ -252,11 +353,15 @@ export const VoiceAssistantPage: React.FC = () => {
           : transcribePhase === 'transcribing'
             ? 'Transcribing your audio...'
             : voiceState === 'listening'
-              ? ui.listening
+              ? continuousVoice
+                ? `Voice conversation active — ${ui.listening}`
+                : ui.listening
               : voiceState === 'processing'
                 ? ui.processing
                 : voiceState === 'responding'
-                  ? ui.responding
+                  ? continuousVoice
+                    ? `${ui.responding} (I will keep listening after replying)`
+                    : ui.responding
                   : voiceState === 'completed'
                     ? ui.completed
                     : voiceState === 'error'
@@ -270,7 +375,7 @@ export const VoiceAssistantPage: React.FC = () => {
         <button
           type="button"
           onClick={() => {
-            endLiveConversation();
+            handleStopVoiceConversation();
             setActivePage('home');
           }}
           className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--sv-surface)] border border-[var(--sv-border)] font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
@@ -349,31 +454,66 @@ export const VoiceAssistantPage: React.FC = () => {
           )}
         </div>
 
-        {/* Dedicated Live Conversation & Audio Transcription Actions */}
+        {/* Primary Start & Stop Continuous Voice Conversation Controls */}
+        <div
+          className="flex flex-wrap items-center justify-center gap-3 w-full max-w-2xl"
+          role="group"
+          aria-label="Voice conversation controls"
+        >
+          <button
+            type="button"
+            disabled={continuousVoice && !isLiveActive}
+            onClick={handleStartVoiceConversation}
+            className={`min-h-[52px] px-6 py-3 rounded-2xl font-bold text-base inline-flex items-center justify-center gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
+              continuousVoice && !isLiveActive
+                ? 'bg-[var(--sv-sage-soft)] text-[var(--sv-green)] border-2 border-[var(--sv-green)] cursor-default'
+                : 'bg-[var(--sv-green)] hover:bg-[var(--sv-green-hover)] text-white shadow-sm cursor-pointer'
+            }`}
+          >
+            <Mic className="w-5 h-5" aria-hidden="true" />
+            <span>{continuousVoice && !isLiveActive ? 'Voice Conversation Active' : 'Start Voice Conversation'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!isAnyVoiceActive}
+            onClick={handleStopVoiceConversation}
+            className={`min-h-[52px] px-6 py-3 rounded-2xl font-bold text-base inline-flex items-center justify-center gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
+              isAnyVoiceActive
+                ? 'bg-[var(--sv-danger)] text-white shadow-sm cursor-pointer'
+                : 'bg-[var(--sv-surface)] text-[var(--sv-ink-muted)] border border-[var(--sv-border)] opacity-60 cursor-not-allowed'
+            }`}
+          >
+            <Square className="w-5 h-5" aria-hidden="true" />
+            <span>Stop Voice Conversation</span>
+          </button>
+        </div>
+
+        {/* Real-Time Live Voice & Audio Transcription Secondary Actions */}
         <div className="flex flex-wrap items-center justify-center gap-3 w-full max-w-2xl">
           <button
             type="button"
             onClick={() => void toggleLiveConversation()}
-            className={`min-h-[48px] px-5 py-3 rounded-xl font-semibold text-sm sm:text-base inline-flex items-center gap-2 cursor-pointer transition-colors ${
+            className={`min-h-[46px] px-5 py-2.5 rounded-xl font-semibold text-sm inline-flex items-center gap-2 cursor-pointer transition-colors ${
               isLiveActive || liveStatus === 'connecting'
                 ? 'bg-[var(--sv-danger)] text-white'
-                : 'bg-[var(--sv-green)] hover:bg-[var(--sv-green-hover)] text-white'
+                : 'bg-[var(--sv-surface)] border border-[var(--sv-border)] hover:border-[var(--sv-green)] text-[var(--sv-ink)]'
             }`}
           >
             {liveStatus === 'connecting' ? (
               <>
-                <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
-                <span>Connecting Live Voice...</span>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Connecting Live Stream...</span>
               </>
             ) : isLiveActive ? (
               <>
-                <PhoneOff className="w-5 h-5" aria-hidden="true" />
-                <span>End Live Conversation</span>
+                <PhoneOff className="w-4 h-4" aria-hidden="true" />
+                <span>End Live Stream</span>
               </>
             ) : (
               <>
-                <PhoneCall className="w-5 h-5" aria-hidden="true" />
-                <span>Start Live Voice Conversation</span>
+                <PhoneCall className="w-4 h-4 text-[var(--sv-green)]" aria-hidden="true" />
+                <span>Live Real-Time Mode</span>
               </>
             )}
           </button>
@@ -382,7 +522,7 @@ export const VoiceAssistantPage: React.FC = () => {
             type="button"
             disabled={transcribePhase === 'transcribing'}
             onClick={() => void handleAudioTranscribePress()}
-            className={`min-h-[48px] px-5 py-3 rounded-xl border font-semibold text-sm sm:text-base inline-flex items-center gap-2 cursor-pointer ${
+            className={`min-h-[46px] px-5 py-2.5 rounded-xl border font-semibold text-sm inline-flex items-center gap-2 cursor-pointer ${
               transcribePhase === 'recording'
                 ? 'bg-[var(--sv-terracotta)] text-white border-[var(--sv-terracotta)]'
                 : 'bg-[var(--sv-peach-soft)] border-[var(--sv-terracotta)]/35 text-[var(--sv-ink)]'
@@ -400,7 +540,7 @@ export const VoiceAssistantPage: React.FC = () => {
               </>
             ) : (
               <>
-                <FileAudio className="w-5 h-5 text-[var(--sv-terracotta)]" aria-hidden="true" />
+                <FileAudio className="w-4 h-4 text-[var(--sv-terracotta)]" aria-hidden="true" />
                 <span>Record & Transcribe Audio</span>
               </>
             )}
@@ -459,6 +599,7 @@ export const VoiceAssistantPage: React.FC = () => {
             type="text"
             value={manualInput}
             onChange={(e) => {
+              pendingSourceRef.current = 'text';
               setManualInput(e.target.value);
               setConfirmMode(false);
             }}
@@ -540,7 +681,7 @@ export const VoiceAssistantPage: React.FC = () => {
                   {turn.role === 'assistant' && (
                     <button
                       type="button"
-                      onClick={() => void speakText(turn.text)}
+                      onClick={() => void speakText(turn.text, language)}
                       className="min-h-[36px] px-3 py-1 rounded-lg bg-[var(--sv-surface-elevated)] border border-[var(--sv-border)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Volume2 className="w-3.5 h-3.5 text-[var(--sv-green)]" aria-hidden="true" />
@@ -571,6 +712,91 @@ export const VoiceAssistantPage: React.FC = () => {
                   )}
               </div>
             ))}
+          </div>
+        )}
+      </section>
+
+      {/* Interaction History: Last 5 Voice Transcripts with Tap-to-Replay */}
+      <section aria-labelledby="interaction-history-heading" className="space-y-4 pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h2
+              id="interaction-history-heading"
+              className="font-display text-xl font-bold inline-flex items-center gap-2"
+            >
+              <History className="w-5 h-5 text-[var(--sv-green)]" aria-hidden="true" />
+              <span>Interaction History</span>
+            </h2>
+            <p className="text-sm text-[var(--sv-ink-muted)]">
+              Last 5 voice transcripts · Tap any entry to replay SathiVaani&apos;s response
+            </p>
+          </div>
+          {voiceHistory.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (replayingId) {
+                  stopSpeech();
+                  setReplayingId(null);
+                }
+                clearVoiceHistory();
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--sv-surface)] border border-[var(--sv-border)] text-sm font-semibold text-[var(--sv-ink-muted)] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+              <span>Clear History</span>
+            </button>
+          )}
+        </div>
+
+        {voiceHistory.length === 0 ? (
+          <div className="p-6 rounded-2xl bg-[var(--sv-surface)] border border-[var(--sv-border)] text-base text-[var(--sv-ink-muted)]">
+            No voice interactions saved yet. Speak to SathiVaani above and your last 5 voice
+            transcripts will appear here so you can tap to replay the response anytime.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {voiceHistory.slice(0, 5).map((entry) => {
+              const isPlayingThis = replayingId === entry.id && isSpeaking;
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => handleReplayHistory(entry)}
+                  aria-pressed={isPlayingThis}
+                  className={`w-full text-start p-5 rounded-2xl border transition-colors cursor-pointer ${
+                    isPlayingThis
+                      ? 'bg-[var(--sv-sage-soft)] border-[var(--sv-green)]'
+                      : 'bg-[var(--sv-surface-elevated)] border-[var(--sv-border)] hover:border-[var(--sv-green)]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <span className="text-xs font-semibold text-[var(--sv-ink-muted)] tabular-nums">
+                      {sourceLabel(entry.source)} · {entry.timestamp} · {entry.languageName}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--sv-green)] whitespace-nowrap shrink-0">
+                      {isPlayingThis ? (
+                        <>
+                          <Square className="w-4 h-4" aria-hidden="true" />
+                          <span>Stop Replay</span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="w-4 h-4" aria-hidden="true" />
+                          <span>Tap to Replay</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <p className="text-base sm:text-lg font-semibold leading-snug text-[var(--sv-ink)]">
+                    “{entry.userTranscript}”
+                  </p>
+                  <p className="text-sm sm:text-base leading-relaxed text-[var(--sv-ink-muted)] border-t border-[var(--sv-border)] pt-2.5 mt-2.5">
+                    SathiVaani: {entry.aiResponse}
+                  </p>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>

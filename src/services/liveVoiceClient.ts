@@ -3,6 +3,7 @@ export interface LiveVoiceCallbacks {
   onInputTranscript: (text: string) => void;
   onOutputTranscript: (text: string) => void;
   onModelSpeaking: (speaking: boolean) => void;
+  onTurnComplete?: () => void;
   onError: (msg: string) => void;
 }
 
@@ -45,6 +46,15 @@ function base64ToInt16(base64: string): Int16Array {
   return new Int16Array(bytes.buffer);
 }
 
+function createAudioContext(preferredSampleRate: number): AudioContext {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  try {
+    return new AudioCtx({ sampleRate: preferredSampleRate });
+  } catch {
+    return new AudioCtx();
+  }
+}
+
 export class LiveVoiceClient {
   private ws: WebSocket | null = null;
   private inputCtx: AudioContext | null = null;
@@ -52,8 +62,10 @@ export class LiveVoiceClient {
   private micStream: MediaStream | null = null;
   private processorNode: ScriptProcessorNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private silentGainNode: GainNode | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
+  private connectSeq = 0;
 
   getMicStream(): MediaStream | null {
     return this.micStream;
@@ -62,6 +74,7 @@ export class LiveVoiceClient {
   private clearScheduledPlayback() {
     for (const src of this.activeSources) {
       try {
+        src.onended = null;
         src.stop();
         src.disconnect();
       } catch {
@@ -77,7 +90,10 @@ export class LiveVoiceClient {
   }
 
   private schedulePcm24k(base64Pcm: string, onSpeakingChange: (speaking: boolean) => void) {
-    if (!this.outputCtx) return;
+    if (!this.outputCtx || this.outputCtx.state === 'closed') return;
+    if (this.outputCtx.state === 'suspended') {
+      void this.outputCtx.resume();
+    }
     const pcm16 = base64ToInt16(base64Pcm);
     if (pcm16.length === 0) return;
 
@@ -121,6 +137,7 @@ export class LiveVoiceClient {
     callbacks: LiveVoiceCallbacks;
   }): Promise<void> {
     this.disconnect();
+    const mySeq = ++this.connectSeq;
     const {
       languageName,
       nativeName,
@@ -132,6 +149,22 @@ export class LiveVoiceClient {
 
     callbacks.onStatus('connecting');
 
+    // Create & resume AudioContexts synchronously during user tap so playback stays unlocked
+    try {
+      this.inputCtx = createAudioContext(16000);
+      this.outputCtx = createAudioContext(24000);
+      if (this.inputCtx.state === 'suspended') void this.inputCtx.resume();
+      if (this.outputCtx.state === 'suspended') void this.outputCtx.resume();
+      this.nextStartTime = this.outputCtx.currentTime;
+    } catch {
+      this.disconnect();
+      callbacks.onError('Audio playback is unavailable in this browser.');
+      callbacks.onStatus('error');
+      return;
+    }
+
+    let hadError = false;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -141,14 +174,15 @@ export class LiveVoiceClient {
           channelCount: 1,
         },
       });
-      this.micStream = stream;
 
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.inputCtx = new AudioCtx({ sampleRate: 16000 });
-      this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+      if (this.connectSeq !== mySeq) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      this.micStream = stream;
       if (this.inputCtx.state === 'suspended') await this.inputCtx.resume();
       if (this.outputCtx.state === 'suspended') await this.outputCtx.resume();
-      this.nextStartTime = this.outputCtx.currentTime;
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const params = new URLSearchParams({
@@ -159,7 +193,23 @@ export class LiveVoiceClient {
       const ws = new WebSocket(`${proto}//${window.location.host}/live?${params.toString()}`);
       this.ws = ws;
 
+      let opened = false;
+      const connectTimer = setTimeout(() => {
+        if (this.connectSeq === mySeq && !opened && ws.readyState !== WebSocket.OPEN) {
+          hadError = true;
+          this.cleanupAudioOnly();
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          callbacks.onError('Live voice connection timed out. Please use Start Voice Conversation or try again.');
+          callbacks.onStatus('error');
+        }
+      }, 10000);
+
       ws.onmessage = (event) => {
+        if (this.connectSeq !== mySeq) return;
         try {
           const msg = JSON.parse(event.data as string) as {
             ready?: boolean;
@@ -172,11 +222,16 @@ export class LiveVoiceClient {
           };
 
           if (msg.error) {
+            clearTimeout(connectTimer);
+            hadError = true;
             callbacks.onError(msg.error);
             callbacks.onStatus('error');
+            this.cleanupAudioOnly();
             return;
           }
           if (msg.ready) {
+            opened = true;
+            clearTimeout(connectTimer);
             callbacks.onStatus('connected');
           }
           if (msg.inputTranscript) {
@@ -192,31 +247,47 @@ export class LiveVoiceClient {
           if (msg.audio) {
             this.schedulePcm24k(msg.audio, callbacks.onModelSpeaking);
           }
+          if (msg.turnComplete) {
+            callbacks.onTurnComplete?.();
+          }
         } catch {
           // ignore malformed messages
         }
       };
 
       ws.onerror = () => {
+        clearTimeout(connectTimer);
+        if (this.connectSeq !== mySeq) return;
+        hadError = true;
+        this.cleanupAudioOnly();
         callbacks.onError('Could not maintain real-time voice connection.');
         callbacks.onStatus('error');
       };
 
       ws.onclose = () => {
+        clearTimeout(connectTimer);
+        if (this.connectSeq !== mySeq) return;
+        this.cleanupAudioOnly();
+        this.ws = null;
         callbacks.onModelSpeaking(false);
-        callbacks.onStatus('closed');
+        if (!hadError && !opened) {
+          callbacks.onError('Live voice connection closed before opening. Please try again.');
+          callbacks.onStatus('error');
+        } else if (!hadError) {
+          callbacks.onStatus('closed');
+        }
       };
 
       ws.onopen = () => {
-        if (!this.inputCtx || !this.micStream) return;
+        if (this.connectSeq !== mySeq || !this.inputCtx || !this.micStream) return;
         const source = this.inputCtx.createMediaStreamSource(this.micStream);
         const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
-        this.sourceNode = source;
-        this.processorNode = processor;
-
-        // Route through silent gain so mic audio isn't echoed back to local speakers
         const silentGain = this.inputCtx.createGain();
         silentGain.gain.value = 0;
+
+        this.sourceNode = source;
+        this.processorNode = processor;
+        this.silentGainNode = silentGain;
 
         processor.onaudioprocess = (e) => {
           if (ws.readyState !== WebSocket.OPEN) return;
@@ -237,7 +308,7 @@ export class LiveVoiceClient {
     }
   }
 
-  disconnect() {
+  private cleanupAudioOnly() {
     this.clearScheduledPlayback();
     if (this.processorNode) {
       try {
@@ -256,6 +327,14 @@ export class LiveVoiceClient {
       }
       this.sourceNode = null;
     }
+    if (this.silentGainNode) {
+      try {
+        this.silentGainNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentGainNode = null;
+    }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
       this.micStream = null;
@@ -268,8 +347,16 @@ export class LiveVoiceClient {
       void this.outputCtx.close();
       this.outputCtx = null;
     }
+  }
+
+  disconnect() {
+    this.connectSeq += 1;
+    this.cleanupAudioOnly();
     if (this.ws) {
       try {
+        this.ws.onclose = null;
+        this.ws.onerror = null;
+        this.ws.onmessage = null;
         this.ws.close();
       } catch {
         // ignore

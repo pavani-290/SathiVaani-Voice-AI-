@@ -55,11 +55,43 @@ export const VoiceVisualizer: React.FC<VoiceVisualizerProps> = ({
 
     let cancelled = false;
     let rafId: number | null = null;
+    let startDelayTimer: ReturnType<typeof setTimeout> | null = null;
     let audioCtx: AudioContext | null = null;
     let sourceNode: MediaStreamAudioSourceNode | null = null;
     let analyserNode: AnalyserNode | null = null;
     let ownedStream: MediaStream | null = null;
     let lastUiLevelUpdate = 0;
+
+    const cleanupAudio = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (sourceNode) {
+        try {
+          sourceNode.disconnect();
+        } catch {
+          // ignore
+        }
+        sourceNode = null;
+      }
+      if (analyserNode) {
+        try {
+          analyserNode.disconnect();
+        } catch {
+          // ignore
+        }
+        analyserNode = null;
+      }
+      if (audioCtx && audioCtx.state !== 'closed') {
+        void audioCtx.close();
+        audioCtx = null;
+      }
+      if (ownedStream) {
+        ownedStream.getTracks().forEach((t) => t.stop());
+        ownedStream = null;
+      }
+    };
 
     const drawIdleBars = () => {
       const canvas = canvasRef.current;
@@ -92,7 +124,7 @@ export const VoiceVisualizer: React.FC<VoiceVisualizerProps> = ({
       }
     };
 
-    const startAudioAnalysis = async () => {
+    const startAudioAnalysis = async (forcedStream?: MediaStream | null) => {
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) {
@@ -100,7 +132,7 @@ export const VoiceVisualizer: React.FC<VoiceVisualizerProps> = ({
           return;
         }
 
-        let targetStream = stream || speechService.getActiveStream();
+        let targetStream = forcedStream ?? stream ?? speechService.getActiveStream();
         if (!targetStream) {
           if (!navigator.mediaDevices?.getUserMedia) {
             setMicUnavailable(true);
@@ -227,32 +259,40 @@ export const VoiceVisualizer: React.FC<VoiceVisualizerProps> = ({
       }
     };
 
-    void startAudioAnalysis();
+    const unsubscribeStream = speechService.onStreamChange((nextStream) => {
+      if (cancelled || stream) return;
+      if (nextStream) {
+        if (startDelayTimer) {
+          clearTimeout(startDelayTimer);
+          startDelayTimer = null;
+        }
+        cleanupAudio();
+        void startAudioAnalysis(nextStream);
+      }
+    });
+
+    const immediateStream = stream || speechService.getActiveStream();
+    if (immediateStream) {
+      void startAudioAnalysis(immediateStream);
+    } else {
+      // Allow SpeechRecognition to initialize first before opening auxiliary visualizer stream
+      drawIdleBars();
+      startDelayTimer = setTimeout(() => {
+        startDelayTimer = null;
+        if (!cancelled) {
+          void startAudioAnalysis(speechService.getActiveStream());
+        }
+      }, 280);
+    }
 
     return () => {
       cancelled = true;
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      if (sourceNode) {
-        try {
-          sourceNode.disconnect();
-        } catch {
-          // ignore
-        }
+      unsubscribeStream();
+      if (startDelayTimer) {
+        clearTimeout(startDelayTimer);
+        startDelayTimer = null;
       }
-      if (analyserNode) {
-        try {
-          analyserNode.disconnect();
-        } catch {
-          // ignore
-        }
-      }
-      if (audioCtx && audioCtx.state !== 'closed') {
-        void audioCtx.close();
-      }
-      if (ownedStream) {
-        ownedStream.getTracks().forEach((t) => t.stop());
-        ownedStream = null;
-      }
+      cleanupAudio();
     };
   }, [isActive, stream, echoCancellation, noiseSuppression, reducedMotion]);
 

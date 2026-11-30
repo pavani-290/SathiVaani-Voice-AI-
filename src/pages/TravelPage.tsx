@@ -29,6 +29,7 @@ export const TravelPage: React.FC = () => {
     speakText,
     speakLocalized,
     startListening,
+    stopListening,
     voiceState,
   } = useSathi();
 
@@ -174,16 +175,20 @@ export const TravelPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            onClick={() =>
-              startListening((spoken) => {
-                setDestination(spoken);
-                void askTravelPlan(spoken);
-              })
-            }
+            onClick={() => {
+              if (voiceState === 'listening') {
+                stopListening();
+              } else {
+                startListening((spoken) => {
+                  setDestination(spoken);
+                  void askTravelPlan(spoken);
+                });
+              }
+            }}
             className="min-h-[48px] px-5 py-3 rounded-xl bg-[var(--sv-peach-soft)] border border-[var(--sv-terracotta)]/30 font-semibold text-base inline-flex items-center gap-2 cursor-pointer"
           >
             <Mic className="w-5 h-5 text-[var(--sv-terracotta)]" aria-hidden="true" />
-            <span>{voiceState === 'listening' ? 'Listening...' : 'Speak Destination'}</span>
+            <span>{voiceState === 'listening' ? 'Tap to Finish' : 'Speak Destination'}</span>
           </button>
 
           <button

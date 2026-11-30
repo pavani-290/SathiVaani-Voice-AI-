@@ -124,3 +124,16 @@ export interface ConversationTurn {
   actionType?: string;
   targetId?: string;
 }
+
+export type VoiceInputSource = 'voice' | 'transcribed' | 'live' | 'text';
+
+export interface VoiceInteractionEntry {
+  id: string;
+  userTranscript: string;
+  aiResponse: string;
+  timestamp: string;
+  languageId: string;
+  languageName: string;
+  source: VoiceInputSource;
+}
+

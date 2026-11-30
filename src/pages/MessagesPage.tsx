@@ -38,7 +38,16 @@ function getRiskVisuals(level: RiskLevel) {
 }
 
 export const MessagesPage: React.FC = () => {
-  const { focusedItemId, language, ui, speakText, speakLocalized, startListening, voiceState } = useSathi();
+  const {
+    focusedItemId,
+    language,
+    ui,
+    speakText,
+    speakLocalized,
+    startListening,
+    stopListening,
+    voiceState,
+  } = useSathi();
 
   const [smsText, setSmsText] = useState('');
   const [voiceQuestion, setVoiceQuestion] = useState('');
@@ -197,18 +206,22 @@ export const MessagesPage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() =>
-                  startListening((spoken) => {
-                    setVoiceQuestion(spoken);
-                    if (smsText.trim()) {
-                      void analyzeSms(smsText, spoken);
-                    }
-                  })
-                }
+                onClick={() => {
+                  if (voiceState === 'listening') {
+                    stopListening();
+                  } else {
+                    startListening((spoken) => {
+                      setVoiceQuestion(spoken);
+                      if (smsText.trim()) {
+                        void analyzeSms(smsText, spoken);
+                      }
+                    });
+                  }
+                }}
                 className="min-h-[48px] px-4 py-3 rounded-xl bg-[var(--sv-peach-soft)] border border-[var(--sv-terracotta)]/30 font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"
               >
                 <Mic className="w-4 h-4 text-[var(--sv-terracotta)]" aria-hidden="true" />
-                <span>{voiceState === 'listening' ? 'Listening...' : 'Ask by Voice'}</span>
+                <span>{voiceState === 'listening' ? 'Tap to Finish' : 'Ask by Voice'}</span>
               </button>
             </div>
 

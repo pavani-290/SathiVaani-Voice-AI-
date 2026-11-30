@@ -15,11 +15,15 @@ import {
   PageId,
   TravelRoute,
   UserPreferences,
+  VoiceInputSource,
+  VoiceInteractionEntry,
   VoiceState,
 } from '../types/sathivaani';
 
 const PREFS_STORAGE_KEY = 'sathivaani_prefs_v1';
 const DEMO_STATE_KEY = 'sathivaani_demo_v1';
+const VOICE_HISTORY_KEY = 'sathivaani_voice_history_v1';
+const MAX_VOICE_HISTORY = 5;
 
 interface SathiContextValue {
   prefs: UserPreferences;
@@ -45,18 +49,32 @@ interface SathiContextValue {
   setVoiceError: (err: string) => void;
   conversation: ConversationTurn[];
   clearConversation: () => void;
+  voiceHistory: VoiceInteractionEntry[];
+  recordVoiceInteraction: (entry: {
+    userTranscript: string;
+    aiResponse: string;
+    source: VoiceInputSource;
+  }) => void;
+  clearVoiceHistory: () => void;
   isSpeaking: boolean;
   isSpeechPaused: boolean;
   lastSpokenText: string;
-  speakText: (text: string, overrideLang?: LanguageOption) => Promise<void>;
-  speakLocalized: (englishOrSourceText: string, overrideLang?: LanguageOption) => Promise<void>;
+  speakText: (text: string, overrideLang?: LanguageOption, forceSpeak?: boolean) => Promise<void>;
+  speakLocalized: (
+    englishOrSourceText: string,
+    overrideLang?: LanguageOption,
+    forceSpeak?: boolean
+  ) => Promise<void>;
   pauseSpeech: () => void;
   resumeSpeech: () => void;
   stopSpeech: () => void;
   repeatLastSpeech: () => void;
   startListening: (onTranscriptReady?: (transcript: string) => void) => void;
   stopListening: () => void;
-  sendToAssistant: (userText: string) => Promise<void>;
+  continuousVoice: boolean;
+  startVoiceConversation: () => void;
+  stopVoiceConversation: () => void;
+  sendToAssistant: (userText: string, source?: VoiceInputSource) => Promise<void>;
   srAnnouncement: string;
   announce: (msg: string) => void;
 }
@@ -102,6 +120,29 @@ function loadStoredDemo(): {
   }
 }
 
+function loadStoredVoiceHistory(): VoiceInteractionEntry[] {
+  try {
+    const raw = localStorage.getItem(VOICE_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is VoiceInteractionEntry =>
+          Boolean(
+            item &&
+              typeof item === 'object' &&
+              typeof item.id === 'string' &&
+              typeof item.userTranscript === 'string' &&
+              typeof item.aiResponse === 'string'
+          )
+      )
+      .slice(0, MAX_VOICE_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
 export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [prefs, setPrefs] = useState<UserPreferences>(loadStoredPrefs);
   const initialDemo = useMemo(loadStoredDemo, []);
@@ -116,11 +157,20 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [liveTranscript, setLiveTranscript] = useState('');
   const [voiceError, setVoiceError] = useState('');
   const [conversation, setConversation] = useState<ConversationTurn[]>([]);
+  const [voiceHistory, setVoiceHistory] = useState<VoiceInteractionEntry[]>(loadStoredVoiceHistory);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isSpeechPaused, setIsSpeechPaused] = useState(false);
   const [lastSpokenText, setLastSpokenText] = useState('');
   const [srAnnouncement, setSrAnnouncement] = useState('');
+  const [continuousVoice, setContinuousVoice] = useState(false);
   const translationCacheRef = React.useRef<Record<string, string>>({});
+  const conversationRef = React.useRef<ConversationTurn[]>([]);
+  conversationRef.current = conversation;
+  const continuousVoiceRef = React.useRef(false);
+  const chatAbortRef = React.useRef<AbortController | null>(null);
+  const autoRelistenTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emptyListenCountRef = React.useRef(0);
+  const startListeningRef = React.useRef<(onTranscriptReady?: (transcript: string) => void) => void>(() => {});
 
   const language = useMemo(() => getLanguageById(prefs.languageId), [prefs.languageId]);
   const ui = useMemo(() => getUiStrings(prefs.languageId), [prefs.languageId]);
@@ -160,6 +210,39 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [bills, routes, notifications]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(VOICE_HISTORY_KEY, JSON.stringify(voiceHistory));
+    } catch {
+      // ignore
+    }
+  }, [voiceHistory]);
+
+  const recordVoiceInteraction = useCallback(
+    (entry: { userTranscript: string; aiResponse: string; source: VoiceInputSource }) => {
+      const userTranscript = entry.userTranscript.trim();
+      const aiResponse = entry.aiResponse.trim();
+      if (!userTranscript || !aiResponse) return;
+
+      const newItem: VoiceInteractionEntry = {
+        id: `vh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        userTranscript,
+        aiResponse,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        languageId: language.id,
+        languageName: language.nativeName,
+        source: entry.source,
+      };
+
+      setVoiceHistory((prev) => [newItem, ...prev].slice(0, MAX_VOICE_HISTORY));
+    },
+    [language.id, language.nativeName]
+  );
+
+  const clearVoiceHistory = useCallback(() => {
+    setVoiceHistory([]);
+  }, []);
+
   const setActivePage = useCallback((page: PageId, focusItemId?: string) => {
     setActivePageState(page);
     setFocusedItemId(focusItemId ?? null);
@@ -184,10 +267,10 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const speakText = useCallback(
-    async (text: string, overrideLang?: LanguageOption) => {
+    async (text: string, overrideLang?: LanguageOption, forceSpeak = false) => {
       const targetLang = overrideLang ?? language;
       setLastSpokenText(text);
-      if (!prefs.voiceAssistance && !overrideLang) {
+      if (!prefs.voiceAssistance && !overrideLang && !forceSpeak) {
         return;
       }
       setIsSpeechPaused(false);
@@ -216,20 +299,20 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const speakLocalized = useCallback(
-    async (sourceText: string, overrideLang?: LanguageOption) => {
+    async (sourceText: string, overrideLang?: LanguageOption, forceSpeak = true) => {
       const targetLang = overrideLang ?? language;
       const clean = sourceText.trim();
       if (!clean) return;
 
-      if (targetLang.id === 'en') {
-        await speakText(clean, targetLang);
+      if (targetLang.id === 'en' && /^[\x00-\x7F\s₹—–’‘“”•·]+$/.test(clean)) {
+        await speakText(clean, targetLang, forceSpeak);
         return;
       }
 
       const cacheKey = `${targetLang.id}:${clean}`;
       const cached = translationCacheRef.current[cacheKey];
       if (cached) {
-        await speakText(cached, targetLang);
+        await speakText(cached, targetLang, forceSpeak);
         return;
       }
 
@@ -247,9 +330,9 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const data = (await resp.json().catch(() => ({}))) as { localizedText?: string };
         const finalText = data.localizedText?.trim() || clean;
         translationCacheRef.current[cacheKey] = finalText;
-        await speakText(finalText, targetLang);
+        await speakText(finalText, targetLang, forceSpeak);
       } catch {
-        await speakText(clean, targetLang);
+        await speakText(clean, targetLang, forceSpeak);
       }
     },
     [language, speakText]
@@ -257,15 +340,28 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const repeatLastSpeech = useCallback(() => {
     if (lastSpokenText) {
-      void speakText(lastSpokenText);
+      void speakText(lastSpokenText, language, true);
     }
-  }, [lastSpokenText, speakText]);
+  }, [lastSpokenText, language, speakText]);
 
   const sendToAssistant = useCallback(
-    async (userText: string) => {
+    async (userText: string, source: VoiceInputSource = 'text') => {
       const clean = userText.trim();
       if (!clean) return;
 
+      if (autoRelistenTimerRef.current) {
+        clearTimeout(autoRelistenTimerRef.current);
+        autoRelistenTimerRef.current = null;
+      }
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+        chatAbortRef.current = null;
+      }
+
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
+
+      speechService.unlockAudio();
       stopSpeech();
       setVoiceError('');
       setVoiceState('processing');
@@ -278,13 +374,14 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
 
-      const nextHistory = [...conversation, userTurn];
-      setConversation(nextHistory);
+      const nextHistory = [...conversationRef.current, userTurn];
+      setConversation((prev) => [...prev, userTurn]);
 
       try {
         const resp = await fetch('/api/assistant/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             message: clean,
             languageCode: language.bcp47,
@@ -301,8 +398,6 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 dueDateLabel: b.dueDateLabel,
                 daysLeftLabel: b.daysLeftLabel,
                 status: b.status,
-                usageSummary: b.usageSummary,
-                lateFeeNote: b.lateFeeNote,
               })),
               savedRoutes: routes.map((r) => ({
                 id: r.id,
@@ -311,7 +406,6 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 modeSummary: r.modeSummary,
                 durationLabel: r.durationLabel,
                 fareLabel: r.fareLabel,
-                steps: r.steps.map((s) => s.instruction),
               })),
               reminders: notifications
                 .filter((n) => !n.dismissed)
@@ -327,6 +421,8 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           error?: string;
         };
 
+        if (controller.signal.aborted) return;
+
         if (!resp.ok || !data.reply) {
           throw new Error(data.error || 'Unable to get a response right now.');
         }
@@ -340,27 +436,52 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           targetId: data.targetId,
         };
 
+        emptyListenCountRef.current = 0;
         setConversation((prev) => [...prev, assistantTurn]);
+        recordVoiceInteraction({
+          userTranscript: clean,
+          aiResponse: data.reply,
+          source,
+        });
         setVoiceState('responding');
         announce(data.reply);
 
-        if (prefs.voiceAssistance) {
-          await speakText(data.reply);
+        if (prefs.voiceAssistance || continuousVoiceRef.current) {
+          await speakText(data.reply, language, true);
         } else {
           setLastSpokenText(data.reply);
           setVoiceState('completed');
         }
+
+        if (continuousVoiceRef.current && !controller.signal.aborted) {
+          autoRelistenTimerRef.current = setTimeout(() => {
+            autoRelistenTimerRef.current = null;
+            if (continuousVoiceRef.current) {
+              startListeningRef.current();
+            }
+          }, 260);
+        }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
         setVoiceError(msg);
         setVoiceState('error');
         announce(msg);
+        if (continuousVoiceRef.current) {
+          continuousVoiceRef.current = false;
+          setContinuousVoice(false);
+        }
+      } finally {
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
       }
     },
     [
       stopSpeech,
       announce,
-      conversation,
       language,
       activePage,
       bills,
@@ -368,11 +489,16 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notifications,
       prefs.voiceAssistance,
       speakText,
+      recordVoiceInteraction,
     ]
   );
 
   const startListening = useCallback(
     (onTranscriptReady?: (transcript: string) => void) => {
+      if (autoRelistenTimerRef.current) {
+        clearTimeout(autoRelistenTimerRef.current);
+        autoRelistenTimerRef.current = null;
+      }
       stopSpeech();
       setVoiceError('');
       setLiveTranscript('');
@@ -388,14 +514,40 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           setLiveTranscript(text);
         },
         onFinal: (finalText) => {
+          emptyListenCountRef.current = 0;
           setLiveTranscript(finalText);
           if (onTranscriptReady) {
             onTranscriptReady(finalText);
           } else {
-            void sendToAssistant(finalText);
+            void sendToAssistant(finalText, 'voice');
           }
         },
+        onNoSpeech: continuousVoiceRef.current
+          ? () => {
+              if (!continuousVoiceRef.current) {
+                setVoiceState('ready');
+                return;
+              }
+              emptyListenCountRef.current += 1;
+              if (emptyListenCountRef.current <= 5) {
+                setLiveTranscript('Still listening — speak whenever you are ready...');
+                autoRelistenTimerRef.current = setTimeout(() => {
+                  autoRelistenTimerRef.current = null;
+                  if (continuousVoiceRef.current) {
+                    startListeningRef.current(onTranscriptReady);
+                  }
+                }, 250);
+              } else {
+                continuousVoiceRef.current = false;
+                setContinuousVoice(false);
+                setVoiceState('ready');
+                setLiveTranscript('Voice conversation paused. Tap Start Voice Conversation to continue.');
+              }
+            }
+          : undefined,
         onError: (msg) => {
+          continuousVoiceRef.current = false;
+          setContinuousVoice(false);
           setVoiceError(msg);
           setVoiceState('error');
           announce(msg);
@@ -408,18 +560,54 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [stopSpeech, announce, language, prefs.echoCancellation, prefs.noiseSuppression, sendToAssistant]
   );
 
+  startListeningRef.current = startListening;
+
   const stopListening = useCallback(() => {
+    if (autoRelistenTimerRef.current) {
+      clearTimeout(autoRelistenTimerRef.current);
+      autoRelistenTimerRef.current = null;
+    }
     speechService.stopListening();
-    setVoiceState('ready');
+    setVoiceState((prev) => (prev === 'listening' ? 'ready' : prev));
   }, []);
 
-  const clearConversation = useCallback(() => {
+  const startVoiceConversation = useCallback(() => {
+    speechService.unlockAudio();
+    if (autoRelistenTimerRef.current) {
+      clearTimeout(autoRelistenTimerRef.current);
+      autoRelistenTimerRef.current = null;
+    }
+    emptyListenCountRef.current = 0;
+    continuousVoiceRef.current = true;
+    setContinuousVoice(true);
+    announce('Voice conversation started. Speak naturally.');
+    startListening();
+  }, [announce, startListening]);
+
+  const stopVoiceConversation = useCallback(() => {
+    continuousVoiceRef.current = false;
+    setContinuousVoice(false);
+    emptyListenCountRef.current = 0;
+    if (autoRelistenTimerRef.current) {
+      clearTimeout(autoRelistenTimerRef.current);
+      autoRelistenTimerRef.current = null;
+    }
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    speechService.stopListening();
     stopSpeech();
-    setConversation([]);
     setLiveTranscript('');
     setVoiceError('');
     setVoiceState('ready');
-  }, [stopSpeech]);
+    announce('Voice conversation stopped.');
+  }, [stopSpeech, announce]);
+
+  const clearConversation = useCallback(() => {
+    stopVoiceConversation();
+    setConversation([]);
+  }, [stopVoiceConversation]);
 
   const markBillPaidDemo = useCallback(
     (billId: string) => {
@@ -461,6 +649,7 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setRoutes(INITIAL_ROUTES);
     setNotifications(INITIAL_NOTIFICATIONS);
     setConversation([]);
+    setVoiceHistory([]);
     setLiveTranscript('');
     setVoiceError('');
     setVoiceState('ready');
@@ -494,6 +683,9 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setVoiceError,
         conversation,
         clearConversation,
+        voiceHistory,
+        recordVoiceInteraction,
+        clearVoiceHistory,
         isSpeaking,
         isSpeechPaused,
         lastSpokenText,
@@ -505,6 +697,9 @@ export const SathiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         repeatLastSpeech,
         startListening,
         stopListening,
+        continuousVoice,
+        startVoiceConversation,
+        stopVoiceConversation,
         sendToAssistant,
         srAnnouncement,
         announce,

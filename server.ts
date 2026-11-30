@@ -1,12 +1,12 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from '@google/genai';
+import { GoogleGenAI, type LiveServerMessage, Modality, ThinkingLevel, Type } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -17,14 +17,14 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '6mb' }));
 
-function getAiClient(apiVersion: string = 'v1beta'): GoogleGenAI | null {
+function getAiClient(apiVersion?: string): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
   return new GoogleGenAI({
     apiKey,
-    apiVersion,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -38,18 +38,163 @@ function clampString(val: unknown, maxLen: number): string {
   return val.trim().slice(0, maxLen);
 }
 
-function mapGeminiError(err: unknown): { status: number; message: string } {
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return fallback;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function ensureWavBase64(base64: string, mimeType?: string): { audioBase64: string; mimeType: string } {
+  const buf = Buffer.from(base64, 'base64');
+  // If already RIFF/WAV (or MP3/OGG), return as-is
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return { audioBase64: base64, mimeType: 'audio/wav' };
+  }
+  const lowerMime = (mimeType || '').toLowerCase();
+  if (lowerMime && !lowerMime.includes('pcm') && !lowerMime.includes('l16')) {
+    return { audioBase64: base64, mimeType: mimeType! };
+  }
+  // Wrap headerless 24kHz mono 16-bit LE PCM in a 44-byte WAV header
+  const sampleRate = 24000;
+  const channels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + buf.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(buf.length, 40);
+  return {
+    audioBase64: Buffer.concat([header, buf]).toString('base64'),
+    mimeType: 'audio/wav',
+  };
+}
+
+function extractErrorStatus(err: unknown): number | undefined {
+  if (err && typeof err === 'object') {
+    const record = err as Record<string, unknown>;
+    if (typeof record.status === 'number') return record.status;
+    if (typeof record.code === 'number') return record.code;
+  }
+  return undefined;
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+  if (/PerDay|GenerateRequestsPerDay/i.test(msg)) {
+    return false;
+  }
+  const status = extractErrorStatus(err);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return /UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|fetch failed|503|502|504/i.test(msg);
+}
+
+async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isRetryableGeminiError(err)) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 180 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
+async function generateTextWithFallback(
+  ai: GoogleGenAI,
+  contents: string,
+  config: Record<string, unknown>
+) {
+  try {
+    return await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents,
+      config: {
+        ...config,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+  } catch (err) {
+    const status = extractErrorStatus(err);
+    const shouldFallback = isRetryableGeminiError(err) || status === 429 || status === 404;
+    if (!shouldFallback) {
+      throw err;
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.warn('Primary model fallback triggered:', errMsg.slice(0, 180));
+    return await ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite',
+      contents,
+      config: {
+        ...config,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    });
+  }
+}
+
+function mapGeminiError(err: unknown): { status: number; message: string } {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const status = extractErrorStatus(err);
+  if (
+    status === 403 ||
+    rawMsg.includes('API_KEY_INVALID') ||
+    rawMsg.includes('PERMISSION_DENIED') ||
+    rawMsg.includes('403')
+  ) {
     return {
       status: 403,
       message: 'The AI service key is missing or needs attention in Settings > Secrets.',
     };
   }
-  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+  if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
     return {
       status: 429,
       message: 'The AI assistant is busy right now. Please wait a moment and try again.',
+    };
+  }
+  if (status === 404 || rawMsg.includes('NOT_FOUND')) {
+    return {
+      status: 502,
+      message: 'The AI model is temporarily unavailable. Please try again shortly.',
+    };
+  }
+  if (status === 400 || rawMsg.includes('INVALID_ARGUMENT')) {
+    return {
+      status: 400,
+      message: 'Could not process that request. Please try asking in simpler words.',
+    };
+  }
+  if (status === 503 || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('DEADLINE_EXCEEDED')) {
+    return {
+      status: 503,
+      message: 'SathiVaani AI is temporarily busy. Please try again in a few seconds.',
     };
   }
   return {
@@ -124,39 +269,35 @@ Instructions:
 4. Never ask for OTPs, PINs, passwords, or CVVs. Remind gently if referencing demo data.`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            reply: {
-              type: Type.STRING,
-              description: 'Calm, simple spoken reply in the user preferred language.',
-            },
-            actionType: {
-              type: Type.STRING,
-              description:
-                'One of: none, open_bill_pay, navigate_bills, navigate_messages, navigate_travel, navigate_notifications, navigate_settings',
-            },
-            targetId: {
-              type: Type.STRING,
-              description: 'Optional matching demo bill id or route id if relevant, else empty string.',
-            },
-            followUpHint: {
-              type: Type.STRING,
-              description: 'One short optional next question the user might say next, in their language.',
-            },
+    const response = await generateTextWithFallback(ai, prompt, {
+      systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          reply: {
+            type: Type.STRING,
+            description: 'Calm, simple spoken reply in the user preferred language.',
           },
-          required: ['reply', 'actionType', 'targetId', 'followUpHint'],
+          actionType: {
+            type: Type.STRING,
+            description:
+              'One of: none, open_bill_pay, navigate_bills, navigate_messages, navigate_travel, navigate_notifications, navigate_settings',
+          },
+          targetId: {
+            type: Type.STRING,
+            description: 'Optional matching demo bill id or route id if relevant, else empty string.',
+          },
+          followUpHint: {
+            type: Type.STRING,
+            description: 'One short optional next question the user might say next, in their language.',
+          },
         },
+        required: ['reply', 'actionType', 'targetId', 'followUpHint'],
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+    const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
     res.json({
       reply: typeof parsed.reply === 'string' && parsed.reply ? parsed.reply : 'I am here to help. Could you please say that again?',
       actionType: typeof parsed.actionType === 'string' ? parsed.actionType : 'none',
@@ -207,62 +348,60 @@ Follow these strict safety rules:
 - If it is a routine informational alert (like normal credit/debit/recharge notice without suspicious links), mark riskLevel as "info" while reminding them to verify in their official bank app if unexpected.`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            meaning: { type: Type.STRING, description: '1. What does this message mean?' },
-            amountInvolved: { type: Type.STRING, description: '2. What amount is involved, or Not applicable.' },
-            whatHappened: { type: Type.STRING, description: '3. What happened in plain words?' },
-            actionRequired: { type: Type.STRING, description: '4. Is there any action required?' },
-            suspiciousCheck: {
-              type: Type.STRING,
-              description: '5. Is there anything suspicious? Clearly phrased as an assessment, not a guarantee.',
-            },
-            nextSteps: { type: Type.STRING, description: '6. What should I do next?' },
-            riskLevel: {
-              type: Type.STRING,
-              description: 'Strictly one of: info, caution, suspicious',
-            },
-            summaryForSpeech: {
-              type: Type.STRING,
-              description: 'A calm 2-3 sentence spoken summary suitable for reading aloud.',
-            },
+    const response = await generateTextWithFallback(ai, prompt, {
+      systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          meaning: { type: Type.STRING, description: '1. What does this message mean?' },
+          amountInvolved: { type: Type.STRING, description: '2. What amount is involved, or Not applicable.' },
+          whatHappened: { type: Type.STRING, description: '3. What happened in plain words?' },
+          actionRequired: { type: Type.STRING, description: '4. Is there any action required?' },
+          suspiciousCheck: {
+            type: Type.STRING,
+            description: '5. Is there anything suspicious? Clearly phrased as an assessment, not a guarantee.',
           },
-          required: [
-            'meaning',
-            'amountInvolved',
-            'whatHappened',
-            'actionRequired',
-            'suspiciousCheck',
-            'nextSteps',
-            'riskLevel',
-            'summaryForSpeech',
-          ],
+          nextSteps: { type: Type.STRING, description: '6. What should I do next?' },
+          riskLevel: {
+            type: Type.STRING,
+            description: 'Strictly one of: info, caution, suspicious',
+          },
+          summaryForSpeech: {
+            type: Type.STRING,
+            description: 'A calm 2-3 sentence spoken summary suitable for reading aloud.',
+          },
         },
+        required: [
+          'meaning',
+          'amountInvolved',
+          'whatHappened',
+          'actionRequired',
+          'suspiciousCheck',
+          'nextSteps',
+          'riskLevel',
+          'summaryForSpeech',
+        ],
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+    const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
     const riskLevel =
       parsed.riskLevel === 'suspicious' || parsed.riskLevel === 'caution' || parsed.riskLevel === 'info'
         ? parsed.riskLevel
         : 'caution';
 
     res.json({
-      meaning: parsed.meaning || '',
-      amountInvolved: parsed.amountInvolved || '',
-      whatHappened: parsed.whatHappened || '',
-      actionRequired: parsed.actionRequired || '',
-      suspiciousCheck: parsed.suspiciousCheck || '',
-      nextSteps: parsed.nextSteps || '',
+      meaning: typeof parsed.meaning === 'string' ? parsed.meaning : '',
+      amountInvolved: typeof parsed.amountInvolved === 'string' ? parsed.amountInvolved : '',
+      whatHappened: typeof parsed.whatHappened === 'string' ? parsed.whatHappened : '',
+      actionRequired: typeof parsed.actionRequired === 'string' ? parsed.actionRequired : '',
+      suspiciousCheck: typeof parsed.suspiciousCheck === 'string' ? parsed.suspiciousCheck : '',
+      nextSteps: typeof parsed.nextSteps === 'string' ? parsed.nextSteps : '',
       riskLevel,
-      summaryForSpeech: parsed.summaryForSpeech || parsed.meaning || '',
+      summaryForSpeech:
+        (typeof parsed.summaryForSpeech === 'string' && parsed.summaryForSpeech) ||
+        (typeof parsed.meaning === 'string' ? parsed.meaning : ''),
     });
   } catch (err) {
     console.error('Message analyze error:', err);
@@ -299,28 +438,24 @@ If they want to pay a bill, state the amount and due date clearly and ask if the
 Remind clearly when discussing demo bill data that payments here are simulated demonstrations only.`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            answer: { type: Type.STRING },
-            matchingBillId: { type: Type.STRING },
-            wantsToPay: { type: Type.BOOLEAN },
-          },
-          required: ['answer', 'matchingBillId', 'wantsToPay'],
+    const response = await generateTextWithFallback(ai, prompt, {
+      systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          answer: { type: Type.STRING },
+          matchingBillId: { type: Type.STRING },
+          wantsToPay: { type: Type.BOOLEAN },
         },
+        required: ['answer', 'matchingBillId', 'wantsToPay'],
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+    const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
     res.json({
-      answer: parsed.answer || '',
-      matchingBillId: parsed.matchingBillId || '',
+      answer: typeof parsed.answer === 'string' ? parsed.answer : '',
+      matchingBillId: typeof parsed.matchingBillId === 'string' ? parsed.matchingBillId : '',
       wantsToPay: Boolean(parsed.wantsToPay),
     });
   } catch (err) {
@@ -367,34 +502,30 @@ Instructions:
 3. Reply completely in ${languageName} (${nativeName}).`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            matchedRouteId: { type: Type.STRING },
-            spokenSummary: { type: Type.STRING },
-            steps: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            easierTip: { type: Type.STRING },
+    const response = await generateTextWithFallback(ai, prompt, {
+      systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          matchedRouteId: { type: Type.STRING },
+          spokenSummary: { type: Type.STRING },
+          steps: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
           },
-          required: ['matchedRouteId', 'spokenSummary', 'steps', 'easierTip'],
+          easierTip: { type: Type.STRING },
         },
+        required: ['matchedRouteId', 'spokenSummary', 'steps', 'easierTip'],
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+    const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
     res.json({
-      matchedRouteId: parsed.matchedRouteId || '',
-      spokenSummary: parsed.spokenSummary || '',
+      matchedRouteId: typeof parsed.matchedRouteId === 'string' ? parsed.matchedRouteId : '',
+      spokenSummary: typeof parsed.spokenSummary === 'string' ? parsed.spokenSummary : '',
       steps: Array.isArray(parsed.steps) ? parsed.steps : [],
-      easierTip: parsed.easierTip || '',
+      easierTip: typeof parsed.easierTip === 'string' ? parsed.easierTip : '',
     });
   } catch (err) {
     console.error('Travel plan error:', err);
@@ -420,13 +551,13 @@ app.post('/api/assistant/localize', async (req: Request, res: Response) => {
   }
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Translate the following everyday assistant message into natural, warm, simple ${languageName} (${nativeName}) suitable to be spoken aloud to a senior citizen. Keep numbers, currency (₹), and route numbers accurate. Return ONLY the translated text without quotes or extra explanation.\n\nMessage:\n${text}`,
-      config: {
+    const response = await generateTextWithFallback(
+      ai,
+      `Translate the following everyday assistant message into natural, warm, simple ${languageName} (${nativeName}) suitable to be spoken aloud to a senior citizen. Keep numbers, currency (₹), and route numbers accurate. Return ONLY the translated text without quotes or extra explanation.\n\nMessage:\n${text}`,
+      {
         systemInstruction: SATHIVAANI_SYSTEM_INSTRUCTION,
-      },
-    });
+      }
+    );
     const translated = (response.text ?? '').trim();
     res.json({ localizedText: translated || text });
   } catch (err) {
@@ -435,8 +566,18 @@ app.post('/api/assistant/localize', async (req: Request, res: Response) => {
   }
 });
 
+const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
+
+function setTtsCache(key: string, val: { audioBase64: string; mimeType: string }) {
+  if (ttsAudioCache.size >= 40) {
+    const oldestKey = ttsAudioCache.keys().next().value;
+    if (oldestKey) ttsAudioCache.delete(oldestKey);
+  }
+  ttsAudioCache.set(key, val);
+}
+
 app.post('/api/speech/tts', async (req: Request, res: Response) => {
-  const ai = getAiClient();
+  const ai = getAiClient('v1beta');
   if (!ai) {
     res.status(503).json({
       error: 'AI speech service is unavailable because GEMINI_API_KEY is not configured.',
@@ -445,76 +586,139 @@ app.post('/api/speech/tts', async (req: Request, res: Response) => {
   }
 
   const text = clampString(req.body?.text, 900);
-  const languageName = clampString(req.body?.languageName, 80) || 'English';
-
   if (!text) {
     res.status(400).json({ error: 'No text provided for speech synthesis.' });
     return;
   }
 
-  try {
-    const ttsConfig = {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: 'Kore' },
-        },
-      },
-    };
+  const cached = ttsAudioCache.get(text);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
 
-    let response;
-    try {
-      response = await ai.models.generateContent({
+  try {
+    const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text,
-                speechMetadata: {
-                  style: `Warm, patient, calm, and clearly articulated voice speaking in ${languageName} for a senior citizen`,
-                },
-              },
-            ],
+            parts: [{ text }],
           },
         ],
-        config: ttsConfig,
-      });
-    } catch (innerErr) {
-      const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
-      if (innerMsg.includes('speechMetadata')) {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
             },
-          ],
-          config: ttsConfig,
-        });
-      } else {
-        throw innerErr;
-      }
-    }
+          },
+        },
+      })
+    );
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const base64Audio = audioPart?.inlineData?.data;
     if (!base64Audio) {
       res.status(502).json({ error: 'Voice audio could not be generated for this message.' });
       return;
     }
 
-    res.json({ audioBase64: base64Audio, mimeType: 'audio/wav' });
+    const formatted = ensureWavBase64(base64Audio, audioPart?.inlineData?.mimeType);
+    setTtsCache(text, formatted);
+    res.json(formatted);
   } catch (err) {
-    console.error('TTS error:', err);
     const mapped = mapGeminiError(err);
+    if (mapped.status === 429) {
+      console.warn('TTS quota reached (429); falling back to device voice.');
+    } else {
+      console.error('TTS error:', err);
+    }
     res.status(mapped.status).json({ error: mapped.message });
   }
 });
 
+app.post('/api/speech/tts-stream', async (req: Request, res: Response) => {
+  const ai = getAiClient('v1beta');
+  if (!ai) {
+    res.status(503).json({
+      error: 'AI speech service is unavailable because GEMINI_API_KEY is not configured.',
+    });
+    return;
+  }
+
+  const text = clampString(req.body?.text, 900);
+  if (!text) {
+    res.status(400).json({ error: 'No text provided for speech synthesis.' });
+    return;
+  }
+
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  try {
+    const responseStream = await ai.models.generateContentStream({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text }],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Kore' },
+          },
+        },
+      },
+    });
+
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.flushHeaders?.();
+
+    let sentAny = false;
+    for await (const chunk of responseStream) {
+      if (aborted) break;
+      const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        const data = part.inlineData?.data;
+        if (data) {
+          sentAny = true;
+          res.write(`${JSON.stringify({ chunk: data, mimeType: part.inlineData?.mimeType || 'audio/l16' })}\n`);
+        }
+      }
+    }
+
+    if (!aborted) {
+      if (!sentAny) {
+        res.write(`${JSON.stringify({ error: 'No audio chunks generated.' })}\n`);
+      }
+      res.end();
+    }
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    if (mapped.status === 429) {
+      console.warn('TTS stream quota reached (429); client will use device voice.');
+    } else {
+      console.error('TTS stream error:', err);
+    }
+    if (!res.headersSent) {
+      res.status(mapped.status).json({ error: mapped.message });
+    } else if (!aborted) {
+      res.write(`${JSON.stringify({ error: mapped.message })}\n`);
+      res.end();
+    }
+  }
+});
+
 app.post('/api/speech/transcribe', async (req: Request, res: Response) => {
-  const ai = getAiClient();
+  const ai = getAiClient('v1beta');
   if (!ai) {
     res.status(503).json({
       error: 'AI transcription is unavailable because GEMINI_API_KEY is not configured.',
@@ -534,22 +738,24 @@ app.post('/api/speech/transcribe', async (req: Request, res: Response) => {
   }
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: audioBase64,
+    const response = await withGeminiRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: audioBase64,
+              },
             },
-          },
-          {
-            text: `Transcribe this spoken user request accurately. Expected language (may include Indian English code-switching): ${languageName}. Return only the spoken words without extra commentary.`,
-          },
-        ],
-      },
-    });
+            {
+              text: `Transcribe this spoken user request accurately. Expected language (may include Indian English code-switching): ${languageName}. Return only the spoken words without extra commentary.`,
+            },
+          ],
+        },
+      })
+    );
 
     res.json({ transcript: (response.text ?? '').trim() });
   } catch (err) {
@@ -562,10 +768,31 @@ app.post('/api/speech/transcribe', async (req: Request, res: Response) => {
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, next: (err?: unknown) => void) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    next(err);
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on('error', (err) => {
+    console.error('WebSocketServer error:', err);
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -578,9 +805,6 @@ async function startServer() {
       });
     }
   }
-
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
     try {
@@ -734,6 +958,10 @@ ${contextSummary ? `Demo household context: ${contextSummary}` : ''}`;
       } catch {
         // ignore malformed frames
       }
+    });
+
+    clientWs.on('error', (err) => {
+      console.error('Client WebSocket error:', err);
     });
 
     clientWs.on('close', () => {

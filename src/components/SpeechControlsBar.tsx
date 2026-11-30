@@ -36,7 +36,9 @@ export const SpeechControlsBar: React.FC<{ textToSpeak?: string }> = ({ textToSp
       {targetText && (
         <button
           type="button"
-          onClick={() => (textToSpeak ? void speakText(textToSpeak) : repeatLastSpeech())}
+          onClick={() =>
+            textToSpeak ? void speakText(textToSpeak, undefined, true) : repeatLastSpeech()
+          }
           className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--sv-green)] hover:bg-[var(--sv-green-hover)] text-white font-semibold text-sm inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
         >
           {textToSpeak ? (
